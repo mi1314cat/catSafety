@@ -1,0 +1,77 @@
+#!/usr/bin/env python3
+"""Offline fake iptables/ip6tables.
+
+State lives under $FAKE_STATE.  This is intentionally a tiny subset:
+  -S [chain], -P chain policy, -C/-I/-D chain ...
+It never invokes the real firewall.  FAKE_IPTABLES_FAIL=1 /
+FAKE_IP6TABLES_FAIL=1 makes -I fail (rollback tests).
+"""
+import os
+import sys
+
+BIN = os.environ.get("FAKE_IPT_BINNAME") or os.path.basename(sys.argv[0])
+state = os.environ.get("FAKE_STATE", "")
+rules_path = os.path.join(state, BIN + ".rules")
+policy_path = os.path.join(state, BIN + ".policy")
+args = sys.argv[1:]
+
+
+def load_rules():
+    try:
+        return [l for l in open(rules_path, encoding="utf-8").read().splitlines() if l]
+    except FileNotFoundError:
+        return []
+
+
+def save_rules(lines):
+    with open(rules_path, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(lines) + ("\n" if lines else ""))
+
+
+def load_policy():
+    try:
+        return open(policy_path, encoding="utf-8").read().strip() or "ACCEPT"
+    except FileNotFoundError:
+        return "ACCEPT"
+
+
+if not args:
+    sys.exit(2)
+
+if args[0] == "-S":
+    print("-P INPUT " + load_policy())
+    for line in load_rules():
+        print(line)
+    sys.exit(0)
+
+if args[0] == "-P":
+    with open(policy_path, "w", encoding="utf-8") as fh:
+        fh.write((args[2] if len(args) > 2 else "ACCEPT") + "\n")
+    sys.exit(0)
+
+if args[0] in ("-C", "-I", "-D"):
+    if len(args) < 2:
+        sys.exit(2)
+    chain = args[1]
+    rest = args[2:]
+    if args[0] == "-I" and rest and rest[0].isdigit():
+        rest = rest[1:]
+    rule = "-A " + chain + " " + " ".join(rest)
+    lines = load_rules()
+    if args[0] == "-C":
+        sys.exit(0 if rule in lines else 1)
+    if args[0] == "-I":
+        if os.environ.get("FAKE_" + BIN.upper() + "_FAIL") == "1":
+            sys.exit(1)
+        if rule not in lines:
+            lines.insert(0, rule)
+        save_rules(lines)
+        sys.exit(0)
+    if args[0] == "-D":
+        if rule in lines:
+            lines.remove(rule)
+            save_rules(lines)
+            sys.exit(0)
+        sys.exit(1)
+
+sys.exit(2)

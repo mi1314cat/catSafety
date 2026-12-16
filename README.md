@@ -2,6 +2,10 @@
 
 防火墙 / 安全工具（UFW / nftables / Fail2ban）—— 为 Xray / Mihomo / Sing-box 三内核设计。
 
+> **v2 端口契约（本分支）**：保留 v1 CLI/字段，新增逐端口 JSON、端口范围、地址族、
+> lease、幂等 token、双栈校验、默认只报告模式、Docker 边界告警与更保守的接管流程。
+> 详见下文“v2 端口契约”。
+
 ## 设计目标（按优先级）
 
 1. **SSH 永不被自己的规则封死**
@@ -143,12 +147,106 @@ catSafety panic
 `/etc/catSafety/ledger.tsv`：
 
 ```
-owner    proto    port    tag    created_at
-xray     both     18300   kernel 1792...
-mihomo   both     20523   kernel 1792...
-share    both     9443    share-service ...
-legacy   both     18090   imported-listening ...
+owner    proto    port    tag          created_at  family  lease  range
+xray     both     18300   kernel       1792...     both    0      10000-20000
+mihomo   both     20523   kernel       1792...     both    0      (空)
+share    tcp      9443    share-service ...        both    0
+legacy   tcp      18090   imported-listening ...   v4      0
 ```
+
+- v1 的 5 列旧行仍可读取：`family` 缺省 `both`、`lease` 缺省 `0`、`range` 缺省为空。
+- `range` 非空时 `port` 是范围起点（如 `port=10000 range=10000-20000`），后端规则生成
+  iptables/ufw 用 `10000:20000`、nft 用 `10000-20000`。
+- `lease` 为 0 表示不过期；非 0 为 epoch 秒，`autosync/guard` 会回收过期记录。
+- 升级旧账本：`catSafety ledger migrate`（先备份 `ledger.tsv.bak.<时间>`，幂等）。
+
+## v2 端口契约
+
+### 端口开放 / 关闭
+
+```bash
+# 单端口，v4+v6 双栈，TCP only（不会顺手开 UDP）
+catSafety port open xray tcp:18300
+# HY2 跳跃范围，UDP，双栈；range 用 start-end
+catSafety port open hy2 udp:10000-20000 --tag hy2 --lease 3600
+# 只开 IPv4；v4-only 后端会如实拒绝/报告，不会假装覆盖 v6
+catSafety port open pcc tcp:8788 --family v4
+# 幂等 token（同 token 同参数重放返回成功，不重复写规则；不同参数报冲突）
+catSafety port open pcc tcp:8788 --token op-20261216-01 --json
+# 关闭只缩小指定协议/地址族；both/both 记录部分关闭会拆成精确剩余单元
+catSafety port close xray tcp:18300 --family v4
+```
+
+支持格式：`8080`、`8080/tcp`、`tcp:8080`、`10000-20000/udp`、`udp:10000-20000`；
+`--proto tcp|udp|both` 可与 `--family v4|v6|both` 组合。owner 只能由字母数字 `._-`
+组成（≤40），`ssh`/`web` 为保留名；SSH/80/443/8443 及包含它们的范围受保护。
+open/close 全程持有 `flock` 锁，失败会回滚账本并撤回本次已写入的规则。
+
+### JSON / plan / diff / verify
+
+```bash
+catSafety json              # 默认 v2（保留 v1 字段 + schema=2 + ports[] + capabilities/docker）
+catSafety json --v2         # 同上
+catSafety json --v1         # 旧字段形状（供严格旧调用方）
+catSafety plan --json       # 只读：待 open/apply/close 动作，不写任何规则
+catSafety diff --json       # 只读：账本/规则/监听/Docker 漂移
+catSafety verify --json     # 校验 SSH/Web/账本逐条双栈；失败退出非 0
+catSafety docker            # Docker 发布端口与绕过 INPUT 的告警/建议
+```
+
+`json` 的 `ports[]` 字段：`owner, proto, port, range, family, lease, tag, state, source,
+listening, rule_ok`；`state` 为 `active|drift|expired`。`capabilities.family.v4/v6`
+如实反映后端/UFW IPV6 配置能否覆盖对应地址族。
+
+### 默认安全行为
+
+- **自动扫描默认 `report`**：只把未登记的公网监听写入
+  `/etc/catSafety/autoscan-report.tsv`，不自动放行。只有
+  `catSafety autoscan allow` 且端口命中显式
+  `/etc/catSafety/autoscan.allow`（如 `tcp 8080`、`udp 10000-20000`）才自动 open。
+- 自动 open 按 `ss` 实际监听地址决定 family，按实际协议只开 TCP 或 UDP；
+  Docker 发布端口（`docker ps` 可见）跳过自动放行并写入 `docker-publish-bypass` 报告，
+  因为 Docker DNAT/FORWARD **绕过 INPUT**，不能假装 INPUT 规则能拦它；建议改为
+  `127.0.0.1` 发布或显式配置 `DOCKER-USER`。
+- Web 保护按协议区分：TCP 80/443/8443，以及**仅在监听到时**的 UDP/443（Nginx QUIC），
+  不会为 80/8443 顺手开 UDP。
+- nft/iptables 同时覆盖 v4/v6；UFW 通过 `/etc/default/ufw` 的 `IPV6=yes` 判断能力，
+  不满足时对 `both/v6` 明确失败，不假通过。
+- 三内核配置扫描会按配置推断协议（如 hysteria2/tuic/wireguard 为 UDP，shadowsocks 为
+  both），不再一律 `both`；无法识别的旧 `.fw-ports` 回退仍按 both 并在报告中注明。
+
+### 接管（更保守）
+
+```bash
+catSafety takeover --manifest       # 只读清单（后端/外部服务/SSH/监听/内核/Docker/计划动作）
+catSafety takeover --dry-run        # 打印计划 + 清单，不备份/不改规则
+catSafety takeover --yes            # 备份 → 导入 legacy → 启用（带 deadman）
+catSafety takeover --yes --stop-foreign       # 显式停止第三方防火墙服务/自启动
+catSafety takeover --yes --delete-inet-filter # 显式删除外来 nft table inet filter
+```
+
+默认**不停止**第三方防火墙服务、**不删除**外来规则；若后端为 nft 且检测到外来
+`table inet filter`，未加 `--delete-inet-filter` 时接管会中止，避免 SSH 被先行 drop。
+备份仍包含 iptables/ip6tables/nft/ufw/crontab/防火墙配置目录；启用仍带 180s deadman。
+
+### 离线测试
+
+```bash
+CS_TEST_ROOT=/path/to/writable/testdir bash tests/test_v2_offline.sh
+```
+
+测试只使用 `tests/fakes/` 里的假 `iptables/ip6tables/nft/ufw/ss/docker/systemctl/crontab`，
+不执行任何真实防火墙写操作。覆盖：v1/v2 JSON、账本迁移、range、family、v4-only 拒绝、
+协议隔离、部分 close、owner 隔离、幂等 token、flock 锁、失败回滚、自动放行默认关闭、
+显式 allowlist、Docker 告警、Web QUIC、nft/ufw 精确删除、verify/plan/diff、接管 manifest。
+
+### 明确未验证
+
+- 未在真实 ufw/nft/iptables 上执行；UFW 的从地址族规则、从 `show added`（未启用时）
+  按 comment 删除、真实 `nft -f` 事务行为需在维护窗口/测试机验证。
+- 未验证真实 SSH 断连/恢复、真实 systemd timer/guard/deadman、真实内核服务。
+- 未改 PCC 或三个内核仓库，也未把端口声明从内核侧接进来；当前仍需通过 owner 清单/
+  显式 open/接管 legacy 过渡。
 
 ## 验证记录（2026-10-18，RN 生产机）
 

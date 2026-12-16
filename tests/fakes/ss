@@ -1,0 +1,7 @@
+#!/bin/bash
+# Offline fake ss.  tcp listener lines come from $FAKE_STATE/ss.tcp,
+# udp from $FAKE_STATE/ss.udp.
+args="$*"
+if [[ "$args" == *u* ]]; then f="$FAKE_STATE/ss.udp"; else f="$FAKE_STATE/ss.tcp"; fi
+[[ -f "$f" ]] && cat "$f"
+exit 0

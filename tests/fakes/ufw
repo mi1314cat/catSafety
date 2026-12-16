@@ -1,0 +1,171 @@
+#!/usr/bin/env python3
+"""Offline fake ufw: queued rules, active flag, v4/v6 display, comments."""
+import json
+import os
+import sys
+
+state = os.environ.get("FAKE_STATE", "")
+path = os.path.join(state, "ufw.state")
+args = [a for a in sys.argv[1:] if a != "--force"]
+
+
+def load():
+    try:
+        return json.load(open(path, encoding="utf-8"))
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {"active": False, "rules": []}
+
+
+def save(data):
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(data, fh)
+
+
+def ipv6_enabled():
+    default = os.environ.get("CS_UFW_DEFAULT_FILE", "/etc/default/ufw")
+    try:
+        return "IPV6=yes" in open(default, encoding="utf-8").read()
+    except FileNotFoundError:
+        return True
+
+
+def parse_rule(tokens):
+    """tokens start with 'allow' (possibly after 'delete')."""
+    if tokens and tokens[0] in ("allow", "limit"):
+        tokens = tokens[1:]
+    comment = ""
+    if "comment" in tokens:
+        i = tokens.index("comment")
+        if i + 1 < len(tokens):
+            comment = tokens[i + 1].strip("'\"")
+    if "from" in tokens:
+        fi = tokens.index("from")
+        src = tokens[fi + 1] if fi + 1 < len(tokens) else "0.0.0.0/0"
+        family = "v6" if ":" in src else "v4"
+        spec = ""
+        proto = ""
+        if "port" in tokens:
+            pi = tokens.index("port")
+            if pi + 1 < len(tokens):
+                spec = tokens[pi + 1]
+        if "proto" in tokens:
+            ti = tokens.index("proto")
+            if ti + 1 < len(tokens):
+                proto = tokens[ti + 1]
+        return [{"family": family, "spec": spec, "proto": proto, "type": "from", "comment": comment}]
+    specproto = tokens[0] if tokens else ""
+    spec, _, proto = specproto.partition("/")
+    if not proto:
+        proto = "both"
+    entries = []
+    families = ["v4", "v6"] if ipv6_enabled() else ["v4"]
+    for fam in families:
+        entries.append({"family": fam, "spec": spec, "proto": proto, "type": "standard", "comment": comment})
+    return entries
+
+
+def display(rule):
+    specproto = rule["spec"] + "/" + rule["proto"]
+    if rule["family"] == "v6":
+        left = specproto + " (v6)"
+        frm = ("::/0" if rule["type"] == "from" else "Anywhere") + " (v6)"
+    else:
+        left = specproto
+        frm = "0.0.0.0/0" if rule["type"] == "from" else "Anywhere"
+    return "%-27s ALLOW       %-27s # %s" % (left, frm, rule["comment"])
+
+
+def added(rule):
+    if rule["type"] == "from":
+        src = "::/0" if rule["family"] == "v6" else "0.0.0.0/0"
+        return "ufw allow from %s to any port %s proto %s comment '%s'" % (
+            src, rule["spec"], rule["proto"], rule["comment"])
+    return "ufw allow %s/%s comment '%s'" % (rule["spec"], rule["proto"], rule["comment"])
+
+
+if not args:
+    sys.exit(2)
+
+if args[0] == "status":
+    data = load()
+    if not data.get("active"):
+        print("Status: inactive")
+        sys.exit(0)
+    print("Status: active")
+    print()
+    print("To                         Action      From")
+    print("--                         ------      ----")
+    numbered = len(args) > 1 and args[1] == "numbered"
+    for i, rule in enumerate(data.get("rules", []), 1):
+        line = display(rule)
+        if numbered:
+            print("[%2d] %s" % (i, line))
+        else:
+            print(line)
+    sys.exit(0)
+
+if args[:2] == ["show", "added"]:
+    data = load()
+    print("Added user rules (see 'ufw status' for running firewall):")
+    seen = set()
+    for rule in data.get("rules", []):
+        line = added(rule)
+        if line not in seen:
+            print(line)
+            seen.add(line)
+    sys.exit(0)
+
+if args[0] == "enable":
+    data = load()
+    data["active"] = True
+    save(data)
+    sys.exit(0)
+
+if args[0] == "disable":
+    data = load()
+    data["active"] = False
+    save(data)
+    sys.exit(0)
+
+if args[0] == "default":
+    sys.exit(0)
+
+if args[0] in ("allow", "limit"):
+    data = load()
+    rules = data.setdefault("rules", [])
+    for rule in parse_rule(args):
+        # mimic ufw: an identical spec in the same family is skipped (comment stays
+        # attached to the first rule).
+        exists = any(r.get("family") == rule["family"] and r.get("spec") == rule["spec"]
+                     and r.get("proto") == rule["proto"] and r.get("type") == rule["type"]
+                     for r in rules)
+        if not exists:
+            rules.append(rule)
+    save(data)
+    sys.exit(0)
+
+if args[0] == "delete":
+    data = load()
+    rules = data.setdefault("rules", [])
+    if len(args) > 1 and args[1].isdigit():
+        idx = int(args[1]) - 1
+        if 0 <= idx < len(rules):
+            rules.pop(idx)
+        save(data)
+        sys.exit(0)
+    if len(args) > 1 and args[1] in ("allow", "limit"):
+        wanted = parse_rule(args[1:])
+        for target in wanted:
+            for i, rule in enumerate(rules):
+                same = (rule.get("family") == target["family"] and rule.get("spec") == target["spec"]
+                        and rule.get("proto") == target["proto"] and rule.get("type") == target["type"])
+                if target["comment"]:
+                    same = same and rule.get("comment") == target["comment"]
+                if same:
+                    rules.pop(i)
+                    break
+        save(data)
+        sys.exit(0)
+    sys.exit(1)
+
+sys.exit(0)

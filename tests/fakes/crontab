@@ -1,0 +1,9 @@
+#!/bin/bash
+# Offline fake crontab:
+case "${1:-}" in
+    -l)
+        [[ -f "$FAKE_STATE/crontab" ]] && cat "$FAKE_STATE/crontab" || exit 1 ;;
+    -)
+        cat >"$FAKE_STATE/crontab" ;;
+    *) exit 0 ;;
+esac

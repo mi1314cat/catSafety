@@ -1,0 +1,7 @@
+#!/bin/bash
+# Offline fake systemctl: everything inactive/empty, mutating calls no-op.
+case "${1:-}" in
+    is-active) echo inactive; exit 3 ;;
+    list-unit-files) exit 0 ;;
+    *) exit 0 ;;
+esac

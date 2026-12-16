@@ -1,0 +1,7 @@
+#!/bin/bash
+# Offline fake docker: `docker ps ...` prints $FAKE_STATE/docker.ps
+args="$*"
+if [[ "$args" == *ps* ]]; then
+    [[ -f "$FAKE_STATE/docker.ps" ]] && cat "$FAKE_STATE/docker.ps"
+fi
+exit 0
